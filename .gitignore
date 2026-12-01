@@ -14,6 +14,15 @@ qrcode*.png
 logs/
 temp/
 *.log
+/运行输出/
+/小车交互显示/运行输出/
+/yolo识别/.venv/
+/yolo识别/Python310/
+/yolo识别/pip-cache/
+/yolo识别/config/
+/yolo识别/models/*.pt
+/yolo识别/outputs/
+/yolo识别/logs/
 
 # 编辑器与系统文件
 .idea/
