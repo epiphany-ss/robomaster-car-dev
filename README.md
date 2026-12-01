@@ -5,12 +5,9 @@
 ## 项目目录
 
 - `小车交互显示/`：综合控制台页面、控制逻辑、配网、离线演示、测试和使用说明。
-- `yolo识别/`：独立 YOLOv8 环境、GPU 依赖、预训练模型与图片/视频/摄像头识别入口。
 - `控制小车代码/`：原配网、连接检查和简易运动控制；`04_ep_console.py` 仅为新目录的兼容入口。
 - `RoboMaster Python SDK/`：原有小车 SDK 环境。
 - `RoboMaster-SDK-master/`：官方参考源码和完整示例。
-
-YOLO 使用方式见 [yolo识别/README.md](yolo识别/README.md)。
 
 ## 当前功能
 

@@ -1,4 +1,0 @@
-# Install CUDA torch wheels from the official PyTorch cu128 index first.
-torch==2.10.0+cu128
-torchvision==0.25.0+cu128
-ultralytics==8.4.220
