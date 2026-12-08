@@ -1,0 +1,11 @@
+_build
+__pycache__
+*pyc
+!.gitignore
+.idea
+
+*.exe
+*.whl
+*.tar.gz
+*.so
+*.egg-info/
