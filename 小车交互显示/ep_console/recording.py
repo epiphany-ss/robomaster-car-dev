@@ -1,26 +1,28 @@
-"""Write the preview's latest camera frame at a regular playback cadence."""
+"""Encode camera frames in receipt order on a real-time MP4 timeline."""
 from datetime import datetime
 from pathlib import Path
+import queue
 import time
 from uuid import uuid4
 
 
-FPS = 15
+FPS = 30
+GAP_LIMIT = 2
 
 
-def record_video(output, get_frame, stop, report):
+def record_video(output, samples, stop, report):
     import cv2
 
-    started = time.monotonic()
-    while not stop.is_set():
-        frame, stamp = get_frame()
-        if frame is not None and stamp >= started:
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            first_stamp, frame = samples.get(timeout=0.1)
             break
-        if time.monotonic() - started >= 3:
-            raise RuntimeError("未收到新画面，请检查图传后重试")
-        stop.wait(0.03)
-    else:
-        return None
+        except queue.Empty:
+            if stop.is_set() and samples.empty():
+                return None
+            if time.monotonic() >= deadline:
+                raise RuntimeError("未收到新画面，请检查图传后重试")
 
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -31,31 +33,55 @@ def record_video(output, get_frame, stop, report):
     writer = cv2.VideoWriter(str(partial), cv2.VideoWriter_fourcc(*"mp4v"), FPS, (width, height))
     frames = 0
     stale = False
+    received = 1
+    longest_gap = 0
+    last_stamp = first_stamp
+    slot = 0
+    next_report = 1
+
+    def quality():
+        duration = last_stamp - first_stamp
+        rate = "{:.1f} fps".format((received - 1) / duration) if duration > 0 else "统计中"
+        return "收帧 {} · 最大间隔 {:.0f} ms".format(rate, longest_gap * 1000)
+
     try:
         if not writer.isOpened():
             raise RuntimeError("无法创建 MP4 文件，请检查输出目录和编码器")
-        next_frame = time.monotonic()
-        # The camera delivers at a variable cadence. Sampling its latest frame
-        # keeps recording independent from SDK reads and from the Tk preview.
-        while not stop.is_set():
-            frame, stamp = get_frame()
-            now = time.monotonic()
-            if frame is None or now - stamp > 2:
+        report("录制中 · 0:00")
+        while True:
+            try:
+                stamp, new_frame = samples.get(timeout=0.1)
+            except queue.Empty:
+                if stop.is_set():
+                    if samples.empty():
+                        break
+                    continue
+                if time.monotonic() - last_stamp >= GAP_LIMIT:
+                    stale = True
+                    break
+                continue
+            gap = stamp - last_stamp
+            longest_gap = max(longest_gap, gap)
+            if gap >= GAP_LIMIT:
                 stale = True
                 break
-            if frame.shape[:2] != (height, width):
+            if new_frame.shape[:2] != (height, width):
                 raise RuntimeError("录制期间视频分辨率发生变化")
-            writer.write(frame)
-            frames += 1
-            if frames == 1:
-                report("录制中 · 0:00")
-            elif frames % FPS == 0:
-                elapsed = frames // FPS
-                report("录制中 · {}:{:02d}".format(*divmod(elapsed, 60)))
-            if now - next_frame > 1 / FPS:
-                next_frame = now
-            next_frame += 1 / FPS
-            stop.wait(max(0, next_frame - time.monotonic()))
+            received += 1
+            last_stamp = stamp
+            next_slot = int((stamp - first_stamp) * FPS + 0.5)
+            # Each slot uses the last frame received for it. Fill holes between
+            # frames to preserve playback time across short reception gaps.
+            for _ in range(slot, next_slot):
+                writer.write(frame)
+                frames += 1
+            frame, slot = new_frame, next_slot
+            elapsed = int(stamp - first_stamp)
+            if elapsed >= next_report:
+                report("录制中 · {}:{:02d} · {}".format(*divmod(elapsed, 60), quality()))
+                next_report = elapsed + 1
+        writer.write(frame)
+        frames += 1
     finally:
         writer.release()
         if not frames:
@@ -72,4 +98,4 @@ def record_video(output, get_frame, stop, report):
     if not valid:
         raise RuntimeError("录像无法读取，部分文件保存在 " + str(partial))
     partial.replace(path)
-    return path, stale
+    return path, stale, quality()

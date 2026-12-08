@@ -68,7 +68,7 @@ class DemoCamera:
         self.video = False
         return True
 
-    def read_cv2_image(self, **kwargs):
+    def read_video_frame(self, **kwargs):
         time.sleep(0.08)
         if not self.video:
             raise queue.Empty()

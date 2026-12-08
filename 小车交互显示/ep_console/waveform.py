@@ -1,4 +1,4 @@
-"""Rolling plots of SDK samples, timestamped when the PC receives them."""
+"""Rolling plots of commands and feedback on the desktop clock."""
 from collections import defaultdict
 import math
 import time
@@ -13,6 +13,7 @@ CHANNELS = [
     ("position", (0,), "底盘位置 X", "距离 (m)"),
     ("position", (1,), "底盘位置 Y", "距离 (m)"),
     ("position", (2,), "底盘累计转角", "角度 (°)"),
+    ("drive_x", (), "下发速度 X", "速度 (m/s)"),
     ("velocity", (3,), "车身速度 X", "速度 (m/s)"),
     ("velocity", (4,), "车身速度 Y", "速度 (m/s)"),
     ("battery", (), "电池电量", "电量 (%)"),
@@ -116,11 +117,20 @@ class WaveformPanel(ttk.Frame):
         for index in self.channels.curselection()[len(PALETTE):]:
             self.channels.selection_clear(index)
 
+    def select_straight_speed(self):
+        self.channels.selection_clear(0, "end")
+        for index, (key, indexes, _, _) in enumerate(CHANNELS):
+            if key == "drive_x" or (key == "velocity" and indexes == (3,)):
+                self.channels.selection_set(index)
+        self.range_seconds.set("10")
+        if self.frozen is not None:
+            self.toggle_pause()
+
     def subscribe_selected(self):
         keys = dict.fromkeys(CHANNELS[index][0] for index in self.channels.curselection())
         _, states = self.controller.snapshot()
         for key in keys:
-            if states.get(key) != "等待数据":
+            if key != "drive_x" and states.get(key) != "等待数据":
                 self.subscribe(key)
 
     def set_connected(self, connected):
@@ -168,7 +178,7 @@ class WaveformPanel(ttk.Frame):
                 if end - points[-1][0] > 3:
                     value += " · 已过期"
             else:
-                value = states.get(key, "未订阅")
+                value = "等待驾驶" if key == "drive_x" else states.get(key, "未订阅")
             label.configure(text="●  {}   {}".format(name, value))
             label.grid()
         if not groups:
@@ -190,7 +200,7 @@ class WaveformPanel(ttk.Frame):
                                text="{:g} s".format((ratio - 1) * seconds), fill=INK)
         self.cursor_data = (left, right, height - 34, begin, end, groups)
         prefix = "已暂停 · " if self.frozen else ""
-        self.info.set(prefix + "以电脑接收时间绘制。不同单位各用一组纵轴，纵轴自动缩放。")
+        self.info.set(prefix + "按电脑下发指令和收到反馈的时间绘制。不同单位各用一组纵轴。")
         if getattr(self, "cursor_x", None) is not None:
             self.draw_cursor(self.cursor_x)
 

@@ -18,6 +18,7 @@ import wave
 
 from .catalog import OUTPUT
 from .recording import record_video
+from .video_metrics import FrameRate
 
 LOG = logging.getLogger(__name__)
 TELEMETRY = {
@@ -34,7 +35,9 @@ TELEMETRY = {
     "armor": ("armor", "sub_hit_event", "unsub_hit_event"),
     "infrared": ("armor", "sub_ir_event", "unsub_ir_event"),
 }
-WAVE_TOPICS = TELEMETRY.keys() - {"armor", "infrared"}
+WAVE_TOPICS = (TELEMETRY.keys() - {"armor", "infrared"}) | {"drive_x"}
+MOTION_PERIOD = 0.05
+STRAIGHT_START_RAMP = 0.30
 
 
 def number(value, low, high, name="数值"):
@@ -73,8 +76,11 @@ class Lease:
 
     def renew(self):
         with self.lock:
-            if self.value:
-                self.expires = self.clock() + 0.30
+            now = self.clock()
+            if self.value is None or now >= self.expires:
+                return False
+            self.expires = now + 0.30
+            return True
 
     def clear(self):
         with self.lock:
@@ -112,13 +118,16 @@ class ConsoleController:
         self.vision_token = 0
         self.video_stop = threading.Event()
         self.recording_stop = threading.Event()
+        self.recording_samples = None
+        self.recording_drops = 0
         self.audio_stop = threading.Event()
         self.video_thread = None
         self.recording_thread = None
         self.audio_thread = None
         self.frame = None
         self.frame_stamp = 0
-        self.video_strategy = "newest"
+        self.video_frames = FrameRate()
+        self.video_strategy = "pipeline"
         self.video_running = False
         self.audio_running = False
         self._last_drive = None
@@ -206,6 +215,10 @@ class ConsoleController:
     def get_frame(self):
         with self.lock:
             return self.frame, self.frame_stamp
+
+    def get_video_metrics(self, now):
+        with self.lock:
+            return self.video_frames.measure(now)
 
     def wave_snapshot(self):
         with self.lock:
@@ -300,12 +313,14 @@ class ConsoleController:
         for key in ("battery", "position", "attitude", "imu", "esc", "velocity"):
             if not self.connected or generation != self.generation:
                 break
-            self._subscribe(key, True, 5)
+            self._subscribe(key, True)
         self.emit("log", "已启动底盘与电量订阅；其他模块可在实时数据页按需订阅")
 
-    def _subscribe(self, key, enabled, freq=5):
+    def _subscribe(self, key, enabled, freq=None):
         if key not in TELEMETRY:
             raise ValueError("未知订阅")
+        if freq is None:
+            freq = 20 if key == "velocity" else 5
         with self.lock:
             generation = self.generation
             active = self.subscriptions.get(key) == "等待数据"
@@ -387,7 +402,7 @@ class ConsoleController:
         elif name == "recording_start":
             self._start_recording()
         elif name == "recording_stop":
-            self.recording_stop.set()
+            self._finish_recording()
         elif name == "video_strategy":
             if p["strategy"] not in ("newest", "pipeline"):
                 raise ValueError("取帧策略无效")
@@ -417,13 +432,17 @@ class ConsoleController:
 
     def _actuate(self, name, p, device):
         if name in ("move", "gimbal_move", "gimbal_center", "servo_move", "robot_mode"):
-            if self.lease.get() or self.actions:
+            if self.lease.get() or self.actions or (name == "robot_mode" and self._last_drive):
                 raise RuntimeError("请先松开运动按钮，并等待当前动作完成或按停止")
         if name == "robot_mode":
             mode = p["mode"]
             if mode not in ("free", "chassis_lead", "gimbal_lead"):
                 raise ValueError("运动模式无效")
             self._checked(device.set_robot_mode(mode=mode))
+            current_mode = device.get_robot_mode()
+            self.emit("robot_mode", current_mode)
+            if current_mode != mode:
+                raise RuntimeError("未能确认整机运动模式已切换")
         elif name == "move":
             x, y = (number(p[k], -1, 1, k + " 距离 m") for k in ("x", "y"))
             z = number(p["z"], -180, 180, "旋转角度 °")
@@ -459,7 +478,7 @@ class ConsoleController:
             rgb = {k: integer(p[k], 0, 255, k.upper()) for k in ("r", "g", "b")}
             self._checked(device.led.set_led(comp=comp, effect=effect, **rgb))
         elif name == "fire":
-            if p["type"] not in ("water", "ir"):
+            if p["type"] != "ir":
                 raise ValueError("发射类型无效")
             self._checked(device.blaster.fire(fire_type=p["type"], times=1))
         elif name == "gimbal_led":
@@ -506,6 +525,7 @@ class ConsoleController:
             return
         failures = []
         with self.actuation_lock:
+            last_kind = self._last_drive[0] if self._last_drive else None
             if cancel:
                 for key, (action, _) in list(self.actions.items()):
                     try:
@@ -515,14 +535,12 @@ class ConsoleController:
                 self.actions.clear()
             # Zero commands are attempted even when action cancellation fails.
             chassis = optional_module(device, "chassis")
-            operations = (lambda: chassis.drive_speed(x=0, y=0, z=0),
-                          lambda: chassis.drive_wheels(w1=0, w2=0, w3=0, w4=0)) if chassis is not None else ()
-            for operation in operations:
+            if chassis is not None and (last_kind == "chassis" or cancel):
                 try:
-                    operation()  # SDK PUSH speed wrapper may return False after send.
+                    self._send_chassis_speed(chassis, 0, 0, 0)
                 except Exception as exc:
                     failures.append(str(exc))
-            if (self._last_drive and self._last_drive[0] == "gimbal") or cancel:
+            if last_kind == "gimbal" or cancel:
                 gimbal = optional_module(device, "gimbal")
                 if gimbal is not None:
                     try:
@@ -536,14 +554,30 @@ class ConsoleController:
                     except Exception as exc:
                         failures.append(str(exc))
                 self.active_servos.clear()
+            # The wheel command can wait for an ACK. Only use it when the
+            # wheels were controlled directly, after the other stop requests.
+            if chassis is not None and last_kind == "wheels":
+                try:
+                    if chassis.drive_wheels(w1=0, w2=0, w3=0, w4=0) is False:
+                        failures.append("四轮停止未收到确认")
+                except Exception as exc:
+                    failures.append(str(exc))
             timer = getattr(chassis, "_auto_timer", None)
-            if timer is not None and hasattr(timer, "cancel"):
+            if (cancel or last_kind in ("chassis", "wheels")) and timer is not None and hasattr(timer, "cancel"):
                 timer.cancel()
             self._last_drive = None
         self.emit("log", "已发送停止请求" + ("；" + "；".join(failures) if failures else ""))
 
+    def _send_chassis_speed(self, chassis, x, y, z, **kwargs):
+        sent_at = time.monotonic()
+        # The SDK's PUSH call does not wait for a receipt from the chassis.
+        chassis.drive_speed(x=x, y=y, z=z, **kwargs)
+        with self.lock:
+            self.history["drive_x"].append((sent_at, x))
+
     def _motion_loop(self):
-        while not self.shutdown.wait(0.05):
+        drive_started = 0
+        while not self.shutdown.wait(MOTION_PERIOD):
             with self.lock:
                 device = self.device
                 connected = self.connected
@@ -563,13 +597,19 @@ class ConsoleController:
                         self._stop_motion(device)
                     if current:
                         kind, values = current
+                        now = time.monotonic()
+                        if current != self._last_drive:
+                            drive_started = now
+                        self._last_drive = current
                         if kind == "chassis":
-                            device.chassis.drive_speed(x=values[0], y=values[1], z=values[2], timeout=0.4)
+                            x, y, z = values
+                            if x and y == z == 0:
+                                x *= min(1.0, (now - drive_started + MOTION_PERIOD) / STRAIGHT_START_RAMP)
+                            self._send_chassis_speed(device.chassis, x, y, z, timeout=0.4)
                         elif kind == "wheels":
                             device.chassis.drive_wheels(**dict(zip(("w1", "w2", "w3", "w4"), values)), timeout=0.4)
                         else:
                             device.gimbal.drive_speed(pitch_speed=values[0], yaw_speed=values[1])
-                        self._last_drive = current
                     for key, (action, deadline) in list(self.actions.items()):
                         if action.is_completed:
                             del self.actions[key]
@@ -613,29 +653,42 @@ class ConsoleController:
         if self.video_thread and self.video_thread.is_alive():
             raise RuntimeError("视频正在启动或运行")
         resolution = p.get("resolution", "360p")
-        strategy = p.get("strategy", "newest")
+        strategy = p.get("strategy", "pipeline")
         if resolution not in ("360p", "540p", "720p") or strategy not in ("newest", "pipeline"):
             raise ValueError("视频参数无效")
         device, generation = self.device, self.generation
         self.video_stop.clear()
         self.video_strategy = strategy
+        with self.lock:
+            self.video_frames = FrameRate()
 
         def run():
             camera = device.camera
             errors = 0
             try:
                 self._checked(camera.start_video_stream(display=False, resolution=resolution))
-                if generation != self.generation:
-                    return
-                self.video_running = True
+                with self.lock:
+                    if generation != self.generation:
+                        return
+                    self.video_running = True
                 self.emit("video", "视频已开启")
                 while not self.video_stop.is_set() and generation == self.generation and not self.shutdown.is_set():
                     try:
-                        frame = camera.read_cv2_image(timeout=0.3, strategy=self.video_strategy)
+                        with self.lock:
+                            recording = self.recording_samples is not None and not self.recording_stop.is_set()
+                        strategy = "pipeline" if recording else self.video_strategy
+                        frame = camera.read_video_frame(timeout=0.3, strategy=strategy)
                         if frame is not None:
+                            stamp = time.monotonic()
                             with self.lock:
                                 if generation == self.generation:
-                                    self.frame, self.frame_stamp = frame, time.monotonic()
+                                    self.frame, self.frame_stamp = frame, stamp
+                                    self.video_frames.append(stamp)
+                                    if self.recording_samples is not None and not self.recording_stop.is_set():
+                                        try:
+                                            self.recording_samples.put_nowait((stamp, frame))
+                                        except queue.Full:
+                                            self.recording_drops += 1
                             errors = 0
                     except queue.Empty:
                         errors += 1
@@ -645,7 +698,8 @@ class ConsoleController:
                 LOG.exception("Video failed")
                 self.emit("error", "视频：" + str(exc))
             finally:
-                self.recording_stop.set()
+                self.video_stop.set()
+                self._finish_recording()
                 try:
                     camera.stop_video_stream()
                 except Exception:
@@ -658,31 +712,46 @@ class ConsoleController:
         self.video_thread.start()
 
     def _stop_video(self):
-        self.recording_stop.set()
         self.video_stop.set()
+        self._finish_recording()
+
+    def _finish_recording(self):
+        with self.lock:
+            self.recording_stop.set()
 
     def _start_recording(self):
         if self.recording_thread and self.recording_thread.is_alive():
             raise RuntimeError("录像正在进行或保存中")
-        if not self.video_running or self.video_stop.is_set():
-            raise RuntimeError("请先开启视频")
-        self.recording_stop.clear()
+        samples = queue.Queue(maxsize=24)
+        with self.lock:
+            if not self.video_running or self.video_stop.is_set():
+                raise RuntimeError("请先开启视频")
+            self.recording_samples = samples
+            self.recording_drops = 0
+            self.recording_stop.clear()
 
         def run():
             self.emit("recording", "等待新画面……")
             try:
-                saved = record_video(OUTPUT / "视频", self.get_frame, self.recording_stop,
+                saved = record_video(OUTPUT / "视频", samples, self.recording_stop,
                                      lambda status: self.emit("recording", status))
+                self._finish_recording()
                 if saved is None:
                     self.emit("recording", "未生成录像")
                     return
-                path, stale = saved
+                path, stale, quality = saved
                 self.emit("file", str(path))
                 status = "图传中断，已保存 " if stale else "已保存 "
-                self.emit("recording", status + path.name)
+                if self.recording_drops:
+                    quality += " · 编码队列丢帧 {}".format(self.recording_drops)
+                self.emit("recording", status + path.name + " · " + quality)
             except Exception as exc:
                 LOG.exception("Video recording failed")
                 self.emit("recording", "录像失败：" + str(exc))
+            finally:
+                with self.lock:
+                    self.recording_stop.set()
+                    self.recording_samples = None
 
         self.recording_thread = threading.Thread(target=run, daemon=True, name="EP-recording")
         self.recording_thread.start()

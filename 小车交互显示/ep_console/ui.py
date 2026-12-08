@@ -11,10 +11,12 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
+import cv2
 from PIL import Image, ImageDraw, ImageTk
 
-from .backend import ConsoleController, TELEMETRY
+from .backend import ConsoleController, TELEMETRY, number
 from .catalog import APP_ROOT, EXAMPLES, OUTPUT, PROJECT, audit_features, sdk_version
+from .video_metrics import FrameRate
 from .waveform import WaveformPanel
 
 BG = "#eef2f6"
@@ -24,6 +26,7 @@ MUTED = "#64798a"
 BLUE = "#1675be"
 GREEN = "#18806c"
 RED = "#c33b49"
+ROBOT_MODE_LABELS = {"free": "自由模式", "chassis_lead": "云台跟随车头", "gimbal_lead": "底盘跟随云台"}
 
 TOPICS = {
     "battery": ("电量", "电量 %"),
@@ -84,6 +87,7 @@ class ConsoleWindow:
         self.topic_vars = {}
         self.last_stamp = 0
         self.last_render = 0
+        self.preview_frames = FrameRate()
         self.photo = None
         self.qr_photo = None
         self.pair_process = None
@@ -97,6 +101,7 @@ class ConsoleWindow:
         root.bind("<FocusOut>", self._lost_focus, add="+")
         root.bind_all("<MouseWheel>", self._scroll, add="+")
         root.after(80, self.poll)
+        root.after(33, self.poll_video)
 
     def var(self, key, default=""):
         value = tk.StringVar(value=str(default))
@@ -234,7 +239,7 @@ class ConsoleWindow:
     def _overview(self):
         body = self.page("驾驶总览", "视频、关键状态与手动驾驶集中显示。按住按钮运动，松开、移出按钮或切换窗口时停止。")
         cards = self.row(body)
-        for key, label in (("battery_card", "电池电量"), ("pose_card", "底盘姿态"), ("link_card", "通信状态")):
+        for key, label in (("battery_card", "电池电量"), ("pose_card", "底盘姿态（偏航 / 俯仰 / 横滚）"), ("link_card", "通信状态")):
             card = tk.Frame(cards, bg="white", padx=18, pady=14, highlightbackground="#dce4eb", highlightthickness=1)
             card.pack(side="left", fill="both", expand=True, padx=(0, 12))
             tk.Label(card, text=label, bg="white", fg=MUTED).pack(anchor="w")
@@ -250,8 +255,10 @@ class ConsoleWindow:
         self.video_label = tk.Label(self.video_surface, text="CAMERA  /  待开启\n\n连接小车后，点击下方“开启视频”", bg="#152c3d", fg="#94b1c6")
         self.video_label.pack(fill="both", expand=True)
         self.video_state = self.var("video_state", "视频未开启")
+        self.video_metrics = self.var("video_metrics", "收帧 — fps · 预览 — fps · 最大间隔 — ms")
         self.recording_state = self.var("recording_state", "未录制")
         ttk.Label(video, textvariable=self.video_state, foreground=MUTED).pack(anchor="w", pady=(6, 0))
+        ttk.Label(video, textvariable=self.video_metrics, foreground=MUTED).pack(anchor="w")
         actions = self.row(video)
         self.button(actions, "开启视频", self.start_video)
         self.button(actions, "关闭", lambda: self.send("video_stop"))
@@ -259,8 +266,8 @@ class ConsoleWindow:
         self.recording_controls(video)
         driver = ttk.LabelFrame(panels, text="手动驾驶", padding=12)
         driver.grid(row=0, column=1, sticky="nsew", pady=12)
-        self.field(self.row(driver), "平移速度 m/s（0.05–0.4）", "drive_speed", "0.15", 20)
-        self.field(self.row(driver), "转向速度 °/s（10–60）", "turn_speed", "20", 20)
+        self.field(self.row(driver), "平移速度 m/s（0.05–0.4）", "drive_speed", "0.35", 20)
+        self.field(self.row(driver), "转向速度 °/s（10–60）", "turn_speed", "30", 20)
         self.chassis_feedback = self.var("chassis_feedback", "车身速度回传 · 未连接")
         ttk.Label(driver, textvariable=self.chassis_feedback, foreground=MUTED, wraplength=360).pack(anchor="w", pady=(3, 0))
         grid = ttk.Frame(driver)
@@ -279,7 +286,9 @@ class ConsoleWindow:
         ttk.Label(driver, text="方向以车头为准\n本页仅鼠标按住控制", foreground=MUTED, justify="center").pack(pady=4)
         self.motion_status = self.var("motion_status", "运动待命")
         ttk.Label(body, textvariable=self.motion_status, foreground=BLUE, font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", pady=8)
-        self.button(self.row(body), "查看底盘、IMU 与传感器数据 →", lambda: self.show("实时数据"), hardware=False)
+        links = self.row(body)
+        self.button(links, "查看底盘、IMU 与传感器数据 →", lambda: self.show("实时数据"), hardware=False)
+        self.button(links, "查看直线起步曲线", self.show_straight_speed, hardware=False)
 
     def _connection(self):
         body = self.page("连接与配网", "组网 STA、热点直连 AP 和 USB RNDIS 均使用当前 SDK。一次只运行一个连接小车的程序。")
@@ -294,8 +303,10 @@ class ConsoleWindow:
         ttk.Label(box, textvariable=self.robot_info, justify="left", wraplength=900).pack(anchor="w", pady=10)
         mode = self.box(body, "整机运动模式")
         row = self.row(mode)
-        self.combo(row, "模式", "robot_mode", ("自由模式 free", "云台跟随底盘 chassis_lead", "底盘跟随云台 gimbal_lead"), 36)
+        self.combo(row, "模式", "robot_mode", tuple("{} {}".format(label, key) for key, label in ROBOT_MODE_LABELS.items()), 36)
         self.button(row, "应用模式", lambda: self.send("robot_mode", mode=self.vars["robot_mode"].get().split()[-1]))
+        self.robot_mode_status = self.var("robot_mode_status", "整机模式：等待查询")
+        ttk.Label(mode, textvariable=self.robot_mode_status, foreground=BLUE).pack(anchor="w", pady=(5, 0))
         ttk.Label(mode, text="跟随模式会联动车身和云台。切换前先停止运动。", foreground=MUTED).pack(anchor="w", pady=8)
         pairing = self.box(body, "扫码配网")
         ttk.Label(pairing, text="电脑先连接目标 Wi-Fi，输入名称和密码，再让小车扫描二维码。配网窗口关闭后临时二维码自动删除。", foreground=MUTED, wraplength=900).pack(anchor="w")
@@ -340,14 +351,15 @@ class ConsoleWindow:
         box = self.box(body, "视频与取帧")
         row = self.row(box)
         self.combo(row, "分辨率（开启前选择）", "resolution", ("360p", "540p", "720p"), 18)
-        strategy = self.combo(row, "取帧策略", "strategy", ("newest", "pipeline"), 18)
+        strategy = self.combo(row, "取帧策略", "strategy", ("pipeline", "newest"), 18)
         strategy.bind("<<ComboboxSelected>>", lambda e: self.send("video_strategy", strategy=self.vars["strategy"].get()) if self.connected else None)
         row = self.row(box)
         self.button(row, "开启视频", self.start_video)
         self.button(row, "关闭视频", lambda: self.send("video_stop"))
         self.button(row, "保存当前帧 PNG", self.capture)
         self.button(row, "回到实时画面", lambda: self.show("驾驶总览"), hardware=False)
-        ttk.Label(box, text="newest：优先最新画面；pipeline：按接收顺序读取。画面超过 2 秒未更新时显示过期提示。", foreground=MUTED, wraplength=900).pack(anchor="w", pady=8)
+        ttk.Label(box, textvariable=self.video_metrics, foreground=BLUE).pack(anchor="w", pady=(6, 0))
+        ttk.Label(box, text="帧率和最大间隔统计最近 2 秒。默认按顺序收帧，预览始终显示最新画面。选择 newest 时，SDK 可能跳过积压的帧。", foreground=MUTED, wraplength=900).pack(anchor="w", pady=8)
         recording = self.box(body, "视频录制 · MP4")
         self.recording_controls(recording, folder=True)
         ttk.Label(recording, text="开启视频后即可录制。结束录制后可继续预览。MP4 保存相机画面，音频可在下方单独录制。", foreground=MUTED, wraplength=900).pack(anchor="w", pady=(3, 5))
@@ -364,13 +376,17 @@ class ConsoleWindow:
         row = self.row(vision)
         self.button(row, "开始识别", lambda: self.send("vision_start", name=self.vars["vision_type"].get().split()[-1], color=self.vars["vision_color"].get()))
         self.button(row, "停止识别", lambda: self.send("vision_stop"))
+        row = self.row(vision)
+        self.button(row, "云台跟随车头", lambda: self.send("robot_mode", mode="chassis_lead"))
+        self.button(row, "恢复自由模式", lambda: self.send("robot_mode", mode="free"))
+        ttk.Label(row, textvariable=self.robot_mode_status, foreground=BLUE).pack(side="left", padx=5)
         ttk.Label(vision, textvariable=self.var("vision_state", "识别未开启"), foreground=BLUE).pack(anchor="w", pady=8)
         self.vision_result = tk.Text(vision, height=8, wrap="word", bg="white", fg=INK, relief="flat", padx=12, pady=10, state="disabled")
         self.vision_result.pack(fill="x")
         ttk.Label(vision, text="一次选择一种识别类型。开启视频后可观察识别框或线条点；没有检测到目标时列表为空。识别结果超过 1 秒不再叠加到画面。", foreground=MUTED, wraplength=900).pack(anchor="w", pady=8)
 
     def _telemetry(self):
-        body = self.page("实时数据", "默认订阅电量、位置、姿态、IMU、四轮电机与速度（5 Hz）。其他模块按需订阅；未回传数据不会显示为 0。")
+        body = self.page("实时数据", "默认订阅车身速度（20 Hz）以及电量、位置、姿态、IMU 和四轮电机（5 Hz）。其他模块按需订阅；未回传数据不会显示为 0。")
         row = self.row(body)
         self.combo(row, "选择数据源", "topic", tuple(label for label, _ in TOPICS.values()), 22)
         self.button(row, "订阅 / 重试", lambda: self.topic_action(True))
@@ -419,7 +435,7 @@ class ConsoleWindow:
             stop.state(["!disabled" if can_stop else "disabled"])
 
     def _lights(self):
-        body = self.page("灯光与发射器", "控制装甲灯与发射器灯，手动单次发射。发射需要在本页勾选启用；离开本页或断开时自动取消勾选。")
+        body = self.page("灯光与发射器", "控制装甲灯与发射器灯，手动单次红外发射。发射需要在本页勾选启用；离开本页或断开时自动取消勾选。")
         led = self.box(body, "装甲灯")
         row = self.row(led)
         self.combo(row, "灯组", "led_comp", ("全部 all", "上装甲 top_all", "下装甲 bottom_all", "左上 top_left", "右上 top_right", "前 bottom_front", "后 bottom_back", "左 bottom_left", "右 bottom_right"), 25)
@@ -449,7 +465,6 @@ class ConsoleWindow:
         ttk.Checkbutton(fire, text="启用本页发射按钮（每次只发射一次）", variable=self.armed).pack(anchor="w", pady=8)
         row = self.row(fire)
         self.button(row, "发射 1 次红外", lambda: self.fire("ir"))
-        self.button(row, "发射 1 颗水弹", lambda: self.fire("water"))
         ttk.Label(fire, text="需要安装对应发射器，并确认发射方向。停止运动按钮会取消排队指令，已发出的单次发射无法撤回。", foreground=MUTED, wraplength=900).pack(anchor="w", pady=8)
 
     def _sensors(self):
@@ -495,6 +510,10 @@ class ConsoleWindow:
         self.button(row, "导出事件日志", self.export_events, hardware=False)
         self.log_text = tk.Text(body, height=24, wrap="word", bg="white", fg=INK, relief="flat", padx=14, pady=12, state="disabled")
         self.log_text.pack(fill="both", expand=True, pady=12)
+
+    def show_straight_speed(self):
+        self.show("参数曲线")
+        self.waveform.select_straight_speed()
 
     def show(self, title, stop=True):
         if stop and (self.held or self.controller.actions):
@@ -552,14 +571,27 @@ class ConsoleWindow:
             self.chassis_feedback.set("车身速度回传 · 未连接")
             self.vars["link_card"].set("未连接")
             self.vars["robot_info"].set("SDK 版本：{}\n机器人信息：未连接".format(sdk_version()))
+            self.robot_mode_status.set("整机模式：等待查询")
+
+    def update_robot_mode(self, mode):
+        label = ROBOT_MODE_LABELS.get(mode)
+        self.robot_mode_status.set("整机模式：" + (label or "未确认"))
+        if label is not None:
+            self.vars["robot_mode"].set("{} {}".format(label, mode))
 
     def drive(self, direction):
         try:
-            speed, turn = float(self.vars["drive_speed"].get()), float(self.vars["turn_speed"].get())
-            if not 0.05 <= speed <= 0.4 or not 10 <= turn <= 60:
-                raise ValueError("平移速度须为 0.05–0.4，转速须为 10–60")
-            values = {"forward": (speed, 0, 0), "back": (-speed, 0, 0), "left": (0, -speed, 0), "right": (0, speed, 0), "turn_left": (0, 0, -turn), "turn_right": (0, 0, turn)}[direction]
-            self.begin_hold("chassis", values)
+            if direction in ("turn_left", "turn_right"):
+                turn = number(self.vars["turn_speed"].get(), 10, 60, "转向速度（°/s）")
+                left = direction == "turn_left"
+                request = "左转" if left else "右转"
+                self.begin_hold("chassis", (0, 0, -turn if left else turn),
+                                "已请求{} {:g} °/s · 松开停止".format(request, turn))
+                return
+            speed = number(self.vars["drive_speed"].get(), 0.05, 0.4, "平移速度（m/s）")
+            values = {"forward": (speed, 0, 0), "back": (-speed, 0, 0),
+                      "left": (0, -speed, 0), "right": (0, speed, 0)}
+            self.begin_hold("chassis", values[direction])
         except ValueError as exc:
             self.log("错误", str(exc))
 
@@ -575,10 +607,10 @@ class ConsoleWindow:
         button.bind("<ButtonPress-1>", press)
         button.bind("<Leave>", self.release)
 
-    def begin_hold(self, kind, values):
+    def begin_hold(self, kind, values, status="运动中 · 松开按钮停止"):
         if self.connected and self.controller.hold(kind, values):
             self.held = True
-            self.motion_status.set("运动中 · 松开按钮停止")
+            self.motion_status.set(status)
 
     def release(self, event=None):
         self.held = False
@@ -742,15 +774,20 @@ class ConsoleWindow:
     def render_video(self):
         frame, stamp = self.controller.get_frame()
         if frame is None or time.monotonic() - stamp > 2:
-            self.video_label.configure(image="", text="CAMERA  /  " + ("画面已过期，请检查图传" if frame is not None else "等待视频画面"))
+            text = "CAMERA  /  " + ("画面已过期，请检查图传" if frame is not None else "等待视频画面")
+            if self.video_label["text"] != text:
+                self.video_label.configure(image="", text=text)
             self.photo = None
             return
         if stamp == self.last_stamp or self.current_page != "驾驶总览":
             return
         self.last_stamp = stamp
-        image = Image.fromarray(frame[:, :, ::-1])
-        data, _ = self.controller.snapshot()
-        detection = data.get("vision")
+        height, width = frame.shape[:2]
+        scale = min(1, max(300, self.video_label.winfo_width()) / width, 300 / height)
+        if scale < 1:
+            frame = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))), interpolation=cv2.INTER_AREA)
+        image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        detection = self.controller.snapshot()[0].get("vision") if self.controller.vision_name else None
         if detection and time.monotonic() - detection[0] < 1:
             draw = ImageDraw.Draw(image)
             w, h = image.size
@@ -768,10 +805,30 @@ class ConsoleWindow:
                     rect = ((x - bw / 2) * w, (y - bh / 2) * h, (x + bw / 2) * w, (y + bh / 2) * h)
                     draw.rectangle(rect, outline="#3af4b4", width=3)
                     draw.text((rect[0] + 3, rect[1] + 3), str(item[4]) if len(item) > 4 else str(self.controller.vision_name), fill="#3af4b4")
-        maxw = max(300, self.video_label.winfo_width())
-        image.thumbnail((maxw, 300))
         self.photo = ImageTk.PhotoImage(image)
         self.video_label.configure(image=self.photo, text="")
+        self.preview_frames.append(time.monotonic())
+
+    def poll_video(self):
+        if self.closing:
+            return
+        if self.current_page == "驾驶总览":
+            try:
+                self.render_video()
+            except Exception:
+                logging.exception("Video preview rendering failed")
+        self.root.after(33, self.poll_video)
+
+    def update_video_metrics(self):
+        now = time.monotonic()
+        receiving, gap = self.controller.get_video_metrics(now) if self.controller.video_running else (None, None)
+        preview = self.preview_frames.measure(now)[0] if self.controller.video_running else None
+        receiving_text = "{:.1f}".format(receiving) if receiving is not None else "—"
+        preview_text = "{:.1f} fps".format(preview) if preview is not None else "— fps"
+        if self.current_page != "驾驶总览":
+            preview_text = "已暂停"
+        gap_text = "{:.0f}".format(gap * 1000) if gap is not None else "—"
+        self.video_metrics.set("收帧 {} fps · 预览 {} · 最大间隔 {} ms".format(receiving_text, preview_text, gap_text))
 
     def poll(self):
         if self.closing:
@@ -800,8 +857,13 @@ class ConsoleWindow:
                 self.log("连接", value)
             elif kind == "info":
                 self.vars["robot_info"].set("SDK 版本：{}\n{}".format(sdk_version(), "\n".join("{}：{}".format(k, v if v is not None and v is not False else "未收到回复") for k, v in value.items())))
+                self.update_robot_mode(value["当前模式"])
+            elif kind == "robot_mode":
+                self.update_robot_mode(value)
+                self.log("模式", self.robot_mode_status.get())
             elif kind == "video":
                 self.video_state.set(value)
+                self.preview_frames = FrameRate()
                 self.log("视频", value)
             elif kind == "recording":
                 self.recording_state.set(value)
@@ -813,12 +875,14 @@ class ConsoleWindow:
                 self.log("动作", value)
             elif kind != "command_done":
                 self.log({"error": "错误", "file": "文件", "log": "信息"}.get(kind, kind), value)
-        if self.held and self.connected:
-            self.controller.lease.renew()
+        if self.held and self.connected and not self.controller.lease.renew():
+            self.held = False
+            self.motion_status.set("连续指令超时，已停止续发 · 请重新按住")
+            logging.warning("Manual drive lease expired while the button was held")
         try:
-            self.render_video()
             self.update_recording_buttons()
             if time.monotonic() - self.last_render > 0.3:
+                self.update_video_metrics()
                 self.update_data()
                 if self.current_page == "参数曲线":
                     self.waveform.render()
